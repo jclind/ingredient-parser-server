@@ -45,14 +45,23 @@ The server will connect to MongoDB, create the required indexes (idempotent), an
 
 | Variable   | Required | Default | Description                        |
 |------------|----------|---------|------------------------------------|
-| `MONGO_URI` | Yes      | —       | MongoDB connection string          |
+| `MONGO_URI` | Yes      | —       | MongoDB connection string. The database name in the URI path is ignored; see `MONGO_DB_NAME`. |
+| `MONGO_DB_NAME` | No | `ingredient_parser` | Database this service reads and writes. It owns its own database and no longer borrows the consuming app's. |
 | `PORT`      | No       | `4001`  | Port the server listens on         |
 
 ```
 # .env
-MONGO_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/prepify?retryWrites=true&w=majority
+MONGO_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
 PORT=4001
 ```
+
+The cluster needs its Network Access allowlist opened to wherever this runs.
+Atlas allowlists are **per project**, so a cluster in a new project does not
+inherit one you configured elsewhere. Railway has no static egress IP, so a
+Railway deploy needs `0.0.0.0/0`. A blocked IP and a terminated cluster produce
+the *identical* `SSL alert number 80` error, so use `openssl s_client` to tell
+them apart: a blocked IP gives "no peer certificate available", while a live
+cluster presents a full certificate chain.
 
 ---
 
@@ -64,12 +73,29 @@ Base URL: `http://localhost:4001` (local) or your Railway deployment URL.
 
 ### GET /health
 
-Health check used by Railway and uptime monitors.
+Health check used by Railway and uptime monitors. It runs a **real read** against
+`ingredient_names`, so it reports the cache as it is right now rather than
+whether the process once connected at boot.
 
-**Response:**
+**Healthy** (`200`). An empty cache still counts as healthy, so a freshly
+pointed cluster does not report degraded:
 ```json
-{ "status": "ok", "service": "ingredient-parser" }
+{ "status": "ok", "service": "ingredient-parser", "spoonacular": true }
 ```
+
+**Degraded** (`503`) when the database is unreachable, uninitialised, or slower
+than the 2s probe timeout:
+```json
+{ "status": "degraded", "service": "ingredient-parser", "spoonacular": true }
+```
+
+`spoonacular` is a boolean only, never the key, and reports whether this process
+can see `SPOONACULAR_API_KEY`.
+
+This used to be a static `200`. That hid a real outage: the service connected at
+boot, its cluster was terminated weeks later, and `/health` kept answering `200`
+while every lookup hung for 30s and then failed. Connect-time success says
+nothing about the state of the database now.
 
 ---
 
@@ -178,7 +204,7 @@ This means you can safely register `"all-purpose flour"` and look it up as `"all
 
 ## Data Model
 
-Two MongoDB collections in the `prepify` database:
+Two MongoDB collections in this service's own database (`MONGO_DB_NAME`, default `ingredient_parser`):
 
 ### `ingredients`
 
@@ -257,5 +283,7 @@ The unique index on `ingredient_names.name` enforces this at the database level,
 
 1. Create a new Railway project
 2. Set the root directory to `server-ingredients/`
-3. Add environment variables: `MONGO_URI` and optionally `PORT`
+3. Add environment variables: `MONGO_URI`, and optionally `MONGO_DB_NAME` and `PORT`
+   - Open the cluster's Network Access to `0.0.0.0/0`; Railway has no static egress IP
+   - Confirm the deploy with `curl <url>/health` and check for `"status":"ok"`, not just a 200
 4. Deploy — Railway uses `railway.json` and `npm start` automatically

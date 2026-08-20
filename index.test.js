@@ -55,8 +55,68 @@ describe('index.js real wiring', () => {
   })
 
   test('GET /health is unaffected by the write limiter and body cap', async () => {
+    app.locals.db = okDb()
     const res = await request(app).get('/health')
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({ status: 'ok', service: 'ingredient-parser' })
   })
+})
+
+// ─── /health reflects real cache readability ─────────────────────────────────
+
+// A db whose ingredient_names.findOne behaves however the test needs.
+function dbWhere(findOne) {
+  return { collection: () => ({ findOne }) }
+}
+const okDb = () => dbWhere(() => Promise.resolve(null))
+
+describe('GET /health probes the database', () => {
+  const original = app.locals.db
+  afterEach(() => {
+    app.locals.db = original
+  })
+
+  test('200 ok when the cache is readable', async () => {
+    app.locals.db = dbWhere(() => Promise.resolve({ _id: 'x' }))
+    const res = await request(app).get('/health')
+    expect(res.status).toBe(200)
+    expect(res.body.status).toBe('ok')
+  })
+
+  test('an empty cache is healthy, not degraded (freshly pointed cluster)', async () => {
+    app.locals.db = dbWhere(() => Promise.resolve(null))
+    const res = await request(app).get('/health')
+    expect(res.status).toBe(200)
+    expect(res.body.status).toBe('ok')
+  })
+
+  // THE REGRESSION. The cluster this service used was terminated while it kept
+  // answering /health with a static 200, so nothing revealed that every lookup
+  // was failing. A static health check passes this test's scenario; a real one
+  // must not.
+  test('503 degraded when the database is unreachable', async () => {
+    app.locals.db = dbWhere(() =>
+      Promise.reject(new Error('tlsv1 alert internal error'))
+    )
+    const res = await request(app).get('/health')
+    expect(res.status).toBe(503)
+    expect(res.body.status).toBe('degraded')
+    // Still reports identity + key visibility, which is what you want mid-incident.
+    expect(res.body).toMatchObject({ service: 'ingredient-parser' })
+    expect(typeof res.body.spoonacular).toBe('boolean')
+  })
+
+  test('503 degraded before the DB is initialised', async () => {
+    app.locals.db = undefined
+    const res = await request(app).get('/health')
+    expect(res.status).toBe(503)
+    expect(res.body.status).toBe('degraded')
+  })
+
+  test('503 degraded when the probe hangs past its timeout', async () => {
+    app.locals.db = dbWhere(() => new Promise(() => {})) // never settles
+    const res = await request(app).get('/health')
+    expect(res.status).toBe(503)
+    expect(res.body.status).toBe('degraded')
+  }, 10000)
 })

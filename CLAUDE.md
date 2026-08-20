@@ -18,7 +18,7 @@ npm run dev       # nodemon on PORT (default 4001); needs MONGO_URI
 npm start         # production start
 ```
 
-`.env`: `MONGO_URI` (required), `PORT` (optional), `SPOONACULAR_API_KEY` (optional — enables Phase 2 server-side miss-fill on the v2 route), `RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS` (optional — /v2 read limit), `WRITE_RATE_LIMIT_MAX`/`WRITE_RATE_LIMIT_WINDOW_MS` (optional — POST /ingredient write limit). DB name is `prepify`.
+`.env`: `MONGO_URI` (required), `PORT` (optional), `SPOONACULAR_API_KEY` (optional — enables Phase 2 server-side miss-fill on the v2 route), `RATE_LIMIT_MAX`/`RATE_LIMIT_WINDOW_MS` (optional — /v2 read limit), `WRITE_RATE_LIMIT_MAX`/`WRITE_RATE_LIMIT_WINDOW_MS` (optional — POST /ingredient write limit), `MONGO_DB_NAME` (optional — default `ingredient_parser`). This service owns its own database; it used to write into the consuming app's `prepify` db, which left its two collections looking like stray Prepify collections nobody dared delete.
 
 ## Architecture
 
@@ -28,7 +28,7 @@ The v1 route is a **pure cache** — on a miss the *client* fetches Spoonacular 
 GET  /ingredient/:name      → v1: raw stored shape        ({ data } or { data: null })
 GET  /v2/ingredient/:name   → v2: neutral projection      ({ data } or { data: null })
 POST /ingredient            → write-back (upsert + name registry); validated + rate-limited
-GET  /health
+GET  /health          # real read of ingredient_names: 200 ok / 503 degraded (NOT a static 200)
 ```
 
 - `services/ingredientStore.js` — all DB logic. `findIngredient` does a two-step lookup: `ingredient_names` registry (name → id) → `ingredients` (by Spoonacular `id`). `writeIngredient` upserts then registers the name, handling conflicts + duplicate-key races.
@@ -38,7 +38,7 @@ GET  /health
 - `services/resolveIngredient.js` — **cache-or-fetch orchestration.** find → on miss + key, `fetchIngredient` + best-effort write-back (query + canonical name) → return; on miss + no key, null. Upstream failures degrade to null; a per-process negative cache + a 200-char name cap protect the paid upstream. The negative cache uses **two TTLs**: a genuine "no match" is cached long (`NO_MATCH_TTL_MS`, 10 min — a stable absence) while a transient/config upstream failure (timeout/network/429/5xx/bad-key/quota) is cached only briefly (`TRANSIENT_TTL_MS`, 60s) so a momentary blip doesn't blackhole a fetchable ingredient. Its key uses the same `normalizeName()` the store uses, so hyphen/whitespace name variants share one entry. Used by the v2 route.
 - `routes/ingredient.js` (v1) and `routes/ingredientV2.js` (v2). Thin HTTP layers. Both mounted in `index.js`.
 
-### Data model (MongoDB, `prepify` db)
+### Data model (MongoDB, `MONGO_DB_NAME` db — default `ingredient_parser`)
 - `ingredients` — one doc per Spoonacular id: `{ id, ingredientData }`. Unique index on `id`.
 - `ingredient_names` — `{ name, ingredientId }`. Many names → one id. Unique index on `name`.
 

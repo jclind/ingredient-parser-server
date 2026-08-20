@@ -27,15 +27,48 @@ const writeLimiter = rateLimit({
   max: Number(process.env.WRITE_RATE_LIMIT_MAX) || 60,
 })
 
-app.get('/health', (req, res) =>
-  res.json({
-    status: 'ok',
+// Reports 200 { status: 'ok' } only when this process can actually READ the
+// cache, and 503 { status: 'degraded' } otherwise.
+//
+// It used to be a static 200. That hid a real outage: the service connected to
+// Mongo fine at boot, the cluster was terminated weeks later, and /health kept
+// answering 200 while every GET /v2/ingredient/:name hung for 30s and then 500'd
+// with a TLS handshake error. Nothing alerted, and the Prepify client that
+// depends on this service just silently lost ingredient prices and images.
+// Connect-time success says nothing about the state of the database now.
+//
+// The probe is a real query rather than a `ping`, for the same reason: a ping can
+// be answered by a cluster that can no longer serve queries (Prepify hit exactly
+// that, see its app.js). `ingredient_names` is the collection every lookup starts
+// from, so if it is unreadable this service cannot do its job. The empty filter
+// with an _id projection is O(1), and a null result (cold, empty cache) is
+// healthy — a freshly pointed cluster must not report degraded.
+//
+// `spoonacular` stays a boolean, never the key itself: it says whether this
+// process can see SPOONACULAR_API_KEY, i.e. whether server-side fetch is active.
+app.get('/health', async (req, res) => {
+  const base = {
     service: 'ingredient-parser',
-    // boolean only — never the key itself; tells us if the running process can
-    // see SPOONACULAR_API_KEY (i.e. whether Phase 2 server-side fetch is active)
     spoonacular: !!process.env.SPOONACULAR_API_KEY,
-  })
-)
+  }
+  let timer
+  try {
+    const db = req.app.locals.db
+    if (!db) throw new Error('db not initialised')
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('health probe timeout')), 2000)
+    })
+    await Promise.race([
+      db.collection('ingredient_names').findOne({}, { projection: { _id: 1 } }),
+      timeout,
+    ])
+    res.json({ status: 'ok', ...base })
+  } catch (err) {
+    res.status(503).json({ status: 'degraded', ...base })
+  } finally {
+    clearTimeout(timer)
+  }
+})
 
 app.use(
   '/ingredient',
@@ -65,16 +98,33 @@ app.use((err, req, res, next) => {
 
 const MONGO_URI = process.env.MONGO_URI
 
+// This service owns its data and no longer borrows Prepify's database.
+//
+// It used to call client.db('prepify'), a leftover from the v1 in-process era
+// when the package wrote to whatever Mongo it was handed. That put `ingredients`
+// and `ingredient_names` inside the consuming app's database, where they looked
+// like stray Prepify collections that nobody dared delete. Both are this
+// service's own cache. Overridable so a deploy can point at a differently-named
+// database without a code change.
+const DB_NAME = process.env.MONGO_DB_NAME || 'ingredient_parser'
+
 async function start() {
   try {
-    const client = await MongoClient.connect(MONGO_URI)
-    const db = client.db('prepify')
+    // Fail fast. The driver defaults to a 30s server-selection window, so an
+    // unreachable cluster made every request hang for the full 30s before
+    // erroring (measured against the terminated cluster on 2026-08-20: 30.2s).
+    // Five seconds is well past a healthy Atlas handshake and short enough that
+    // a caller gets a real error instead of a stalled page.
+    const client = await MongoClient.connect(MONGO_URI, {
+      serverSelectionTimeoutMS: 5000,
+    })
+    const db = client.db(DB_NAME)
     app.locals.db = db
 
     await db.collection('ingredients').createIndex({ id: 1 }, { unique: true })
     await db.collection('ingredient_names').createIndex({ name: 1 }, { unique: true })
 
-    console.log('Connected to MongoDB')
+    console.log(`Connected to MongoDB (db: ${DB_NAME})`)
     app.listen(PORT, () => {
       console.log(`Ingredient parser service running on port ${PORT}`)
     })
