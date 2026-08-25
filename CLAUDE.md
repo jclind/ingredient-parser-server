@@ -13,7 +13,7 @@ The Prepify ingredient service: a lightweight Express + MongoDB **cache** for in
 ## Commands
 
 ```bash
-npm test          # jest + supertest — 98 tests across 10 suites
+npm test          # jest + supertest — 108 tests across 10 suites
 npm run dev       # nodemon on PORT (default 4001); needs MONGO_URI
 npm start         # production start
 ```
@@ -33,7 +33,7 @@ GET  /health          # real read of ingredient_names: 200 ok / 503 degraded (NO
 
 - `services/ingredientStore.js` — all DB logic. `findIngredient` does a two-step lookup: `ingredient_names` registry (name → id) → `ingredients` (by Spoonacular `id`). `writeIngredient` upserts then registers the name, handling conflicts + duplicate-key races.
 - `services/normalizeName.js` — lowercase, hyphens→spaces, collapse internal whitespace runs, trim. Applied on both read and write (and by the v2 negative cache), so `All-Purpose  Flour` / `all purpose flour` collapse to one key. (Guards non-string input → `''`.)
-- `services/mapToNeutral.js` — **the v2 projection.** Raw stored doc → `{ name, category, imageFilename, possibleUnits, nutrition, estimatedPrices:{perGramCents,perUnitCents} }`. Pure, defensive, crash-safe on any input. Returns the bare image *filename* (the client sizes it).
+- `services/mapToNeutral.js` — **the v2 projection.** Raw stored doc → `{ name, category, imageFilename, possibleUnits, nutrition, estimatedPrices:{perGramCents,perUnitCents} }`. Pure, defensive, crash-safe on any input. Returns the bare image *filename* (the client sizes it). **Drops `perUnitCents` when it equals `perGramCents`**: Spoonacular's "price for amount=1" resolves to one gram for bulk ingredients, so passing it on hands clients a per-gram price labelled per-unit (it priced `1 1/3 cup salsa` at $0.01). Countable ingredients are unaffected, their two values differ by 40x or more.
 - `services/spoonacular.js` — **Phase 2 fetch.** `fetchIngredient(name, {apiKey, fetchImpl})`: search → two `/information` calls (unit=grams + plain) → stored-doc with `estimatedPrices`. Native `fetch` (injectable), 8s timeout, key sent as `x-api-key` header. Throws clear errors on timeout/401/402/429/5xx/network/malformed-body.
 - `services/resolveIngredient.js` — **cache-or-fetch orchestration.** find → on miss + key, `fetchIngredient` + best-effort write-back (query + canonical name) → return; on miss + no key, null. Upstream failures degrade to null; a per-process negative cache + a 200-char name cap protect the paid upstream. The negative cache uses **two TTLs**: a genuine "no match" is cached long (`NO_MATCH_TTL_MS`, 10 min — a stable absence) while a transient/config upstream failure (timeout/network/429/5xx/bad-key/quota) is cached only briefly (`TRANSIENT_TTL_MS`, 60s) so a momentary blip doesn't blackhole a fetchable ingredient. Its key uses the same `normalizeName()` the store uses, so hyphen/whitespace name variants share one entry. Used by the v2 route.
 - `routes/ingredient.js` (v1) and `routes/ingredientV2.js` (v2). Thin HTTP layers. Both mounted in `index.js`.
