@@ -46,7 +46,9 @@ The server will connect to MongoDB, create the required indexes (idempotent), an
 | Variable   | Required | Default | Description                        |
 |------------|----------|---------|------------------------------------|
 | `MONGO_URI` | Yes      | —       | MongoDB connection string          |
+| `MONGO_DB`  | No       | `prepify` | Database the server selects. Overrides the DB name in `MONGO_URI`'s path. Set to a scratch DB to test without touching production. |
 | `PORT`      | No       | `4001`  | Port the server listens on         |
+| `KROGER_PRICE_TTL_SECONDS` | No | `172800` (48h) | TTL for cached Kroger prices before MongoDB auto-removes them |
 
 ```
 # .env
@@ -217,6 +219,104 @@ Global name registry. One document per registered name.
 Multiple names can point to the same `ingredientId`. A name can only point to one `ingredientId`. Unique index on `name`.
 
 Indexes for both collections are created automatically when the server starts.
+
+---
+
+## Kroger Price Cache (v2)
+
+v2 of the client (`@jclind/ingredient-parser-v2`) adds **real Kroger retail
+prices**. Because those prices are specific to a store and a moment in time,
+they are **not** mixed into the Spoonacular metadata cache above. They live in
+their own collection and expire automatically.
+
+### GET /kroger-price/:locationId/:name
+
+Looks up a cached Kroger price for one store (`locationId`) and ingredient name.
+The name is normalized the same way as `/ingredient`. Always returns HTTP 200;
+`data` is `null` on a miss.
+
+```bash
+curl http://localhost:4001/kroger-price/01400943/eggs
+```
+```json
+{
+  "data": {
+    "locationId": "01400943",
+    "store": "Ralphs",
+    "matchedProduct": "Kroger Grade A Large Eggs",
+    "regular": 3.49,
+    "promo": null,
+    "perUnit": 0.1938,
+    "unit": "ct",
+    "fetchedAt": "2026-06-01T00:00:00.000Z"
+  }
+}
+```
+
+### POST /kroger-price
+
+Write-back after the client fetches a live price from Kroger. Fire-and-forget.
+
+**Request body:**
+```json
+{
+  "name": "eggs",
+  "priceData": {
+    "locationId": "01400943",
+    "store": "Ralphs",
+    "matchedProduct": "Kroger Grade A Large Eggs",
+    "regular": 3.49,
+    "promo": null,
+    "perUnit": 0.1938,
+    "unit": "ct",
+    "fetchedAt": "2026-06-01T00:00:00.000Z"
+  }
+}
+```
+
+`priceData.locationId` is required (it is the store partition key). Returns
+`{ "status": "ok" }`, or `400` if `name`/`priceData.locationId` is missing.
+
+### `kroger_prices` collection
+
+One document per **(store, ingredient name)** pair — each store keeps a single
+current price per name.
+
+```json
+{
+  "_id": ObjectId("..."),
+  "locationId": "01400943",
+  "name": "eggs",
+  "priceData": { "...the KrogerPriceData above..." },
+  "fetchedAt": ISODate("2026-06-01T00:00:00Z")
+}
+```
+
+Two indexes, both created automatically on startup:
+
+- **Unique** compound index on `{ locationId: 1, name: 1 }` — one current price
+  per store per name (writes upsert).
+- **TTL** index on `fetchedAt` with `expireAfterSeconds`
+  (`KROGER_PRICE_TTL_SECONDS`, default 48h) — MongoDB removes stale prices on
+  its own.
+
+> ⚠️ **What you need to change in your MongoDB**
+>
+> Nothing manual day-to-day — the collection and both indexes are created
+> idempotently when the server boots. But note:
+>
+> 1. **Redeploy the server** so the new `createIndex` calls run; the
+>    `kroger_prices` collection and its TTL index won't exist until then.
+> 2. The **TTL index requires `fetchedAt` to be a BSON `Date`** (the server
+>    writes it as one). If you ever backfill or hand-edit documents, store
+>    `fetchedAt` as a Date, not a string, or they will never expire.
+> 3. To change how long prices live, set `KROGER_PRICE_TTL_SECONDS` (see
+>    Environment Variables). Changing it does **not** retroactively rebuild the
+>    TTL index — if you need the new value applied immediately, drop the index
+>    once and let the server recreate it on next boot:
+>    `db.kroger_prices.dropIndex('fetchedAt_1')`.
+> 4. The client's own `krogerCacheTtlMs` (default 24h) governs freshness on
+>    reads; the server TTL is just a backstop that garbage-collects old rows.
 
 ---
 
