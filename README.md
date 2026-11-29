@@ -262,7 +262,7 @@ server-ingredients/
 
 **`routes/ingredient.js`** — Thin HTTP layer. Validates request shape, calls service functions, maps results to HTTP responses. No DB access directly.
 
-**`services/ingredientStore.js`** — All database logic lives here. `findIngredient` does a two-step lookup: name registry → ingredient collection. `writeIngredient` upserts the ingredient then registers the name, handling conflicts and duplicate key race conditions.
+**`services/ingredientStore.js`** — All database logic lives here. `findIngredient` does a two-step lookup: name registry → ingredient collection. `writeIngredient` checks the name first, inserts the ingredient only if its ID has no stored document, then registers the name, handling conflicts and duplicate key race conditions. It never replaces a stored document.
 
 **`services/normalizeName.js`** — Single pure function. Imported by both `ingredientStore.js` (for storage/lookup) and available for client-side use if you need to pre-normalize a name before sending it.
 
@@ -274,6 +274,8 @@ When `POST /ingredient` is called with a name that already exists in `ingredient
 
 - If it maps to the **same** Spoonacular ID → `no-op` (safe to call repeatedly)
 - If it maps to a **different** Spoonacular ID → `409 Conflict` (the name is taken)
+
+Writes are add-only. A POST can add an ingredient or a new name for one, but it never replaces a stored ingredient document, whatever the response. A `409` writes nothing.
 
 The unique index on `ingredient_names.name` enforces this at the database level, so even concurrent writes cannot create duplicates. The service handles the resulting duplicate key error (MongoDB error code `11000`) and returns an appropriate response.
 
