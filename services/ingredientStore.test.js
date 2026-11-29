@@ -122,7 +122,7 @@ describe('writeIngredient', () => {
     expect(result.message).toMatch(/already maps to ingredient ID 99999/)
   })
 
-  test('upserts the ingredient regardless of name conflict status', async () => {
+  test('writes the ingredient with $setOnInsert so an existing document is never replaced', async () => {
     const namesColl = {
       findOne: jest.fn().mockResolvedValue({ name: 'flour', ingredientId: 20081 }),
       insertOne: jest.fn(),
@@ -133,9 +133,23 @@ describe('writeIngredient', () => {
     await writeIngredient(db, 'flour', flourData)
     expect(ingredientsColl.updateOne).toHaveBeenCalledWith(
       { id: 20081 },
-      { $set: { ingredientData: flourData } },
+      { $setOnInsert: { ingredientData: flourData } },
       { upsert: true }
     )
+  })
+
+  test('writes nothing when the name maps to a different ingredient id', async () => {
+    const namesColl = {
+      findOne: jest.fn().mockResolvedValue({ name: 'flour', ingredientId: 99999 }),
+      insertOne: jest.fn(),
+    }
+    const ingredientsColl = { updateOne: jest.fn() }
+    const db = { collection: (n) => (n === 'ingredient_names' ? namesColl : ingredientsColl) }
+
+    const result = await writeIngredient(db, 'flour', flourData)
+    expect(result.status).toBe('conflict')
+    expect(ingredientsColl.updateOne).not.toHaveBeenCalled()
+    expect(namesColl.insertOne).not.toHaveBeenCalled()
   })
 
   test('normalizes the name before inserting', async () => {

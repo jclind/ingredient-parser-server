@@ -18,7 +18,7 @@ function fakeDb() {
       let d = arr.find(x => matches(x, q))
       if (!d) {
         if (!options.upsert) return
-        d = { ...q }
+        d = { ...q, ...upd.$setOnInsert }
         arr.push(d)
       }
       if (upd.$set) Object.assign(d, upd.$set)
