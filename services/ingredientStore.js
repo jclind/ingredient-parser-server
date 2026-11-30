@@ -10,25 +10,33 @@ async function findIngredient(db, name) {
 }
 
 // Returns { status: 'created' | 'no-op' | 'conflict', message? }
+//
+// Add-only. POST /ingredient has no auth, so a write can add an ingredient or a
+// new name for one, but it never replaces a stored document. The name check runs
+// first, so a conflict writes nothing. $setOnInsert only takes effect when the
+// upsert inserts, so an existing document for this id stays as it is.
 async function writeIngredient(db, name, ingredientData) {
   const { id } = ingredientData
   const normalized = normalizeName(name)
 
-  await db.collection('ingredients').updateOne(
-    { id },
-    { $set: { ingredientData } },
-    { upsert: true }
-  )
-
   const existing = await db.collection('ingredient_names').findOne({ name: normalized })
 
-  if (existing) {
-    if (existing.ingredientId === id) return { status: 'no-op' }
+  if (existing && existing.ingredientId !== id) {
     return {
       status: 'conflict',
       message: `Name "${normalized}" already maps to ingredient ID ${existing.ingredientId}`,
     }
   }
+
+  // Runs for no-op too, so a registered name whose document went missing gets
+  // one back instead of missing on every read.
+  await db.collection('ingredients').updateOne(
+    { id },
+    { $setOnInsert: { ingredientData } },
+    { upsert: true }
+  )
+
+  if (existing) return { status: 'no-op' }
 
   try {
     await db.collection('ingredient_names').insertOne({ name: normalized, ingredientId: id })

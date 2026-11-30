@@ -13,7 +13,7 @@ The Prepify ingredient service: a lightweight Express + MongoDB **cache** for in
 ## Commands
 
 ```bash
-npm test          # jest + supertest — 108 tests across 10 suites
+npm test          # jest + supertest — 116 tests across 11 suites
 npm run dev       # nodemon on PORT (default 4001); needs MONGO_URI
 npm start         # production start
 ```
@@ -27,11 +27,11 @@ The v1 route is a **pure cache** — on a miss the *client* fetches Spoonacular 
 ```
 GET  /ingredient/:name      → v1: raw stored shape        ({ data } or { data: null })
 GET  /v2/ingredient/:name   → v2: neutral projection      ({ data } or { data: null })
-POST /ingredient            → write-back (upsert + name registry); validated + rate-limited
+POST /ingredient            → write-back (add-only + name registry); validated + rate-limited
 GET  /health          # real read of ingredient_names: 200 ok / 503 degraded (NOT a static 200)
 ```
 
-- `services/ingredientStore.js` — all DB logic. `findIngredient` does a two-step lookup: `ingredient_names` registry (name → id) → `ingredients` (by Spoonacular `id`). `writeIngredient` upserts then registers the name, handling conflicts + duplicate-key races.
+- `services/ingredientStore.js` — all DB logic. `findIngredient` does a two-step lookup: `ingredient_names` registry (name → id) → `ingredients` (by Spoonacular `id`). `writeIngredient` is add-only: it checks the name first, inserts the ingredient doc only if that id has none (`$setOnInsert`), then registers the name, handling conflicts + duplicate-key races. A POST never replaces a stored doc, and a 409 writes nothing. The server's own v2 write-back goes through the same function, so it doesn't refresh an already-stored doc either.
 - `services/normalizeName.js` — lowercase, hyphens→spaces, collapse internal whitespace runs, trim. Applied on both read and write (and by the v2 negative cache), so `All-Purpose  Flour` / `all purpose flour` collapse to one key. (Guards non-string input → `''`.)
 - `services/mapToNeutral.js` — **the v2 projection.** Raw stored doc → `{ name, category, imageFilename, possibleUnits, nutrition, estimatedPrices:{perGramCents,perUnitCents} }`. Pure, defensive, crash-safe on any input. Returns the bare image *filename* (the client sizes it). **Drops `perUnitCents` when it equals `perGramCents`**: Spoonacular's "price for amount=1" resolves to one gram for bulk ingredients, so passing it on hands clients a per-gram price labelled per-unit (it priced `1 1/3 cup salsa` at $0.01). Countable ingredients are unaffected, their two values differ by 40x or more.
 - `services/spoonacular.js` — **Phase 2 fetch.** `fetchIngredient(name, {apiKey, fetchImpl})`: search → two `/information` calls (unit=grams + plain) → stored-doc with `estimatedPrices`. Native `fetch` (injectable), 8s timeout, key sent as `x-api-key` header. Throws clear errors on timeout/401/402/429/5xx/network/malformed-body.
