@@ -8,8 +8,8 @@ const { resolveIngredient } = require('./resolveIngredient')
 const db = {}
 const fetched = { id: 20081, name: 'wheat flour', estimatedPrices: { estimatedGramPrice: 0.1 } }
 
-// fresh negative cache per call so tests don't bleed into each other
-const opts = (extra = {}) => ({ apiKey: 'k', negativeCache: new Map(), ...extra })
+// fresh caches per call so tests don't bleed into each other
+const opts = (extra = {}) => ({ apiKey: 'k', negativeCache: new Map(), inFlight: new Map(), ...extra })
 
 beforeEach(() => jest.clearAllMocks())
 
@@ -45,6 +45,61 @@ describe('resolveIngredient', () => {
     fetchIngredient.mockResolvedValue(fetched)
     await resolveIngredient(db, 'Wheat Flour', opts())
     expect(writeIngredient).toHaveBeenCalledTimes(1)
+  })
+
+  test('concurrent normalized misses share one search and write-back', async () => {
+    findIngredient.mockResolvedValue(null)
+    writeIngredient.mockResolvedValue({ status: 'created' })
+    fetchIngredient.mockImplementation(jest.requireActual('./spoonacular').fetchIngredient)
+    let finishSearch
+    let startSearch
+    const searchStarted = new Promise(resolve => { startSearch = resolve })
+    const searchResponse = new Promise(resolve => { finishSearch = resolve })
+    const doc = { id: 11215, name: 'garlic', estimatedCost: { value: 1 } }
+    const fetchImpl = jest.fn(async url => {
+      if (url.includes('search?')) {
+        startSearch()
+        return searchResponse
+      }
+      return { ok: true, json: async () => doc }
+    })
+    const options = opts({ fetchImpl })
+    const first = resolveIngredient(db, 'Garlic', options)
+    const second = resolveIngredient(db, 'garlic', options)
+    await searchStarted
+    finishSearch({ ok: true, json: async () => ({ results: [{ id: doc.id }] }) })
+    const [a, b] = await Promise.all([first, second])
+
+    expect(fetchImpl.mock.calls.filter(([url]) => url.includes('search?'))).toHaveLength(1)
+    expect(a).toMatchObject({ id: doc.id, name: 'garlic' })
+    expect(b).toBe(a)
+    expect(writeIngredient).toHaveBeenCalledTimes(1)
+    expect(writeIngredient).toHaveBeenCalledWith(db, 'Garlic', a)
+    expect(options.inFlight.size).toBe(0)
+  })
+
+  test('a failed shared fetch returns null and clears the in-flight map', async () => {
+    findIngredient.mockResolvedValue(null)
+    fetchIngredient.mockImplementation(jest.requireActual('./spoonacular').fetchIngredient)
+    let failSearch
+    let startSearch
+    const searchStarted = new Promise(resolve => { startSearch = resolve })
+    const searchResponse = new Promise((resolve, reject) => { failSearch = reject })
+    const fetchImpl = jest.fn(() => {
+      startSearch()
+      return searchResponse
+    })
+    const options = opts({ fetchImpl })
+    const first = resolveIngredient(db, 'Garlic', options)
+    const second = resolveIngredient(db, 'garlic', options)
+    await searchStarted
+    const pending = options.inFlight.get('garlic')
+    failSearch(new Error('ECONNRESET'))
+    expect(await Promise.all([first, second])).toEqual([null, null])
+    expect(pending).toBeInstanceOf(Promise)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(options.inFlight.size).toBe(0)
+    expect(writeIngredient).not.toHaveBeenCalled()
   })
 
   test('miss + key + no Spoonacular match → null, no write', async () => {
