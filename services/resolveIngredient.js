@@ -28,8 +28,9 @@ const NO_MATCH_TTL_MS = 10 * 60 * 1000
 // window, while still throttling a hot retry loop.
 const TRANSIENT_TTL_MS = 60 * 1000
 
-// module-level default; injectable for tests
+// module-level defaults; injectable for tests
 const defaultNegativeCache = new Map()
+const defaultInFlight = new Map()
 
 async function safeWrite(db, name, doc) {
   try {
@@ -44,7 +45,10 @@ async function safeWrite(db, name, doc) {
 async function resolveIngredient(
   db,
   name,
-  { apiKey, fetchImpl, timeoutMs, negativeCache = defaultNegativeCache, now = Date.now } = {}
+  {
+    apiKey, fetchImpl, timeoutMs, negativeCache = defaultNegativeCache,
+    inFlight = defaultInFlight, now = Date.now,
+  } = {}
 ) {
   const cached = await findIngredient(db, name)
   if (cached) return cached
@@ -64,32 +68,43 @@ async function resolveIngredient(
     negativeCache.delete(key)
   }
 
-  let fetched
+  if (inFlight.has(key)) return inFlight.get(key)
+
+  // Share the fetch and write-back so only the first caller does paid work.
+  const pending = (async () => {
+    let fetched
+    try {
+      fetched = await fetchIngredient(name, { apiKey, fetchImpl, timeoutMs })
+    } catch (err) {
+      // Transient/config upstream failure → degrade to a miss (not a 500) and
+      // remember it only briefly (recoverable).
+      console.warn(`[v2] Spoonacular fetch failed for "${name}": ${err.message}`)
+      negativeCache.set(key, t + TRANSIENT_TTL_MS)
+      return null
+    }
+
+    // No match, or a malformed doc we shouldn't cache or serve. A clean "no match"
+    // is a stable absence → cache it long.
+    if (!fetched || fetched.id == null || !fetched.name) {
+      negativeCache.set(key, t + NO_MATCH_TTL_MS)
+      return null
+    }
+
+    // Best-effort write-back. Register the query name and (if different) the
+    // canonical name, so both resolve to a cache hit next time.
+    await safeWrite(db, name, fetched)
+    if (typeof fetched.name === 'string' && normalizeName(fetched.name) !== key) {
+      await safeWrite(db, fetched.name, fetched)
+    }
+
+    return fetched
+  })()
+  inFlight.set(key, pending)
   try {
-    fetched = await fetchIngredient(name, { apiKey, fetchImpl, timeoutMs })
-  } catch (err) {
-    // Transient/config upstream failure → degrade to a miss (not a 500) and
-    // remember it only briefly (recoverable).
-    console.warn(`[v2] Spoonacular fetch failed for "${name}": ${err.message}`)
-    negativeCache.set(key, t + TRANSIENT_TTL_MS)
-    return null
+    return await pending
+  } finally {
+    inFlight.delete(key)
   }
-
-  // No match, or a malformed doc we shouldn't cache or serve. A clean "no match"
-  // is a stable absence → cache it long.
-  if (!fetched || fetched.id == null || !fetched.name) {
-    negativeCache.set(key, t + NO_MATCH_TTL_MS)
-    return null
-  }
-
-  // Best-effort write-back. Register the query name and (if different) the
-  // canonical name, so both resolve to a cache hit next time.
-  await safeWrite(db, name, fetched)
-  if (typeof fetched.name === 'string' && normalizeName(fetched.name) !== key) {
-    await safeWrite(db, fetched.name, fetched)
-  }
-
-  return fetched
 }
 
 module.exports = { resolveIngredient }

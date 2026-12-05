@@ -24,20 +24,23 @@ function httpError(status) {
 async function getJson(url, fetchImpl, { apiKey, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  let res
   try {
-    res = await fetchImpl(url, { headers: { 'x-api-key': apiKey }, signal: controller.signal })
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw new Error('Spoonacular request timed out')
-    throw new Error(`Spoonacular network error: ${err.message}`)
+    let res
+    try {
+      res = await fetchImpl(url, { headers: { 'x-api-key': apiKey }, signal: controller.signal })
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('Spoonacular request timed out')
+      throw new Error(`Spoonacular network error: ${err.message}`)
+    }
+    if (!res.ok) throw httpError(res.status)
+    try {
+      return await res.json()
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw new Error('Spoonacular request timed out')
+      throw new Error('Spoonacular returned a malformed response')
+    }
   } finally {
     clearTimeout(timer)
-  }
-  if (!res.ok) throw httpError(res.status)
-  try {
-    return await res.json()
-  } catch {
-    throw new Error('Spoonacular returned a malformed response')
   }
 }
 

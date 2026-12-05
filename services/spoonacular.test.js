@@ -101,6 +101,22 @@ describe('fetchIngredient', () => {
     await expect(fetchIngredient('x', { apiKey: 'k', fetchImpl })).rejects.toThrow(/timed out/i)
   })
 
+  test('times out a body that stalls after headers arrive', async () => {
+    const fetchImpl = async (url, { signal }) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          const error = new Error('aborted')
+          error.name = 'AbortError'
+          reject(error)
+        }, { once: true })
+      }),
+    })
+    await expect(fetchIngredient('x', { apiKey: 'k', fetchImpl, timeoutMs: 10 }))
+      .rejects.toThrow('Spoonacular request timed out')
+  }, 1000)
+
   test('throws on a malformed (non-JSON) 200 body', async () => {
     const fetchImpl = async () => ({ ok: true, status: 200, json: async () => { throw new Error('Unexpected token') } })
     await expect(fetchIngredient('x', { apiKey: 'k', fetchImpl })).rejects.toThrow(/malformed/i)
